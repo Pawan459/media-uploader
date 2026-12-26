@@ -1,265 +1,64 @@
-# Media Uploader (Multipart + Single PUT)
+# media-uploader
 
-A Node.js/TypeScript module that uploads files from a remote URL to an S3-compatible storage, supporting **multipart** uploads for large files and **single PUT** for smaller ones.
+Copies a file from a URL into S3-compatible storage, in parallel parts, without ever holding the whole file in memory. Node.js and TypeScript.
 
-## Overview
+<picture>
+  <source media="(min-width: 801px) and (prefers-color-scheme: dark)" srcset="docs/lost-part-dark.svg">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/lost-part-narrow-dark.svg">
+  <source media="(max-width: 800px)" srcset="docs/lost-part-narrow-light.svg">
+  <img alt="Two recorded uploads of a 24.1 MB file in five parts, with a slow part 1. Before: success is reported at 1.7 seconds, part 1 arrives at 2.9 seconds and is refused with 404, and 18.9 MB are stored. After: success is reported at 2.7 seconds, when part 1 has arrived, and all 24.1 MB are stored." src="docs/lost-part-light.svg" width="100%">
+</picture>
 
-This repository demonstrates:
+The upload once reported success while a fifth of the file was missing. These are two recorded runs against MinIO, an S3-compatible server, with a slow connection for part 1.
 
-1. **Two Strategies**:
-   - **SinglePutStrategy** for smaller files
-   - **MultipartStrategy** for larger or unknown-size files
-2. **Streaming** approach to avoid loading entire files into memory
-3. **Concurrency Control** for multipart uploads
-4. **Error Handling** (e.g., too-large files, remote server errors, failing part uploads)
-5. **Extensive Test Coverage** using **Vitest** and **mocks** for `undici` and the S3 client
+## What went wrong
 
-## Table of Contents
+The uploader keeps a list of the parts still on their way, so it knows when to go on. After waiting for **one** part to finish, it took **all** of them off the list. A slow part was then waited for by nobody. The file was completed without it, the call returned success, and when the part landed 1.3 seconds later the store refused it: 404, no such upload. All 28 tests were green, because in the tests no part was ever slow.
 
-- [Features](#features)
-- [Folder Structure](#folder-structure)
-- [Prerequisites](#prerequisites)
-- [Installation](#installation)
-- [Usage](#usage)
-  - [Single PUT Example](#single-put-example)
-  - [Multipart Upload Example](#multipart-upload-example)
-- [Testing](#testing)
-  - [Running Tests](#running-tests)
-  - [Mocks & Edge Cases](#mocks--edge-cases)
-- [Key Files & Descriptions](#key-files--descriptions)
-- [Common Issues](#common-issues)
-- [Contributing](#contributing)
-- [License](#license)
+The [fix](https://github.com/Pawan459/media-uploader/commit/ab6b3c2) lets each part leave the list only when it has settled itself. Four new tests decide in which order the parts finish, so the slow case is now checked every time:
 
----
+- the file completes only after the slowest part, with every part in order
+- never more parts open than the limit allows
+- a late failure waits for the open parts, then aborts once, so nothing is left behind in the store
+- part number and upload id go as parameters, not inside the key
 
-## Features
-
-1. **Stream-Based Upload**
-
-   - Avoids reading the entire file into memory
-   - Uses **Node.js** streams for smaller files and **multipart** chunking for large files
-
-2. **Multipart Upload**
-
-   - Splits the remote file into parts (configurable size, default 5 MB)
-   - Uploads parts **concurrently**, never more than the limit (default 3)
-   - Completes only after **every** part has landed, however slow one is
-   - If **any** part fails, waits for the open parts, then aborts once, so S3 keeps no stray parts
-
-3. **Error Handling**
-
-   - **FileTooLargeError** if a file exceeds `maxFileSize`
-   - **RemoteServerError** if remote URL returns a non-2xx status
-   - **UnsupportedContentTypeError** for disallowed MIME types
-
-4. **Configurable**
-
-   - S3 settings (endpoint, region, keys, bucket)
-   - Threshold for switching from single PUT to multipart
-   - Max concurrency, max file size, part size
-
-5. **Extensive Test Coverage with Vitest**
-   - Mocks for **`undici.request`** calls (HEAD and GET)
-   - Mocks for **S3** client calls (PutObject, CreateMultipartUpload, UploadPart, CompleteMultipartUpload, AbortMultipartUpload)
-   - Edge cases: missing body, large file, failing part, concurrency checks
-
----
-
-## Folder Structure
-
-```
-.
-├── README.md
-├── LICENSE
-├── nodemon.json
-├── package.json
-├── tsconfig.json
-├── vitest.config.ts
-├── src/
-│   ├── constants/
-│   │   └── index.ts
-│   ├── errors/
-│   │   ├── __tests__/
-│   │   │   └── errors.test.ts
-│   │   ├── error.ts
-│   │   ├── index.ts
-│   ├── shared/
-│   │   ├── index.ts
-│   │   ├── interface.ts
-│   ├── strategies/
-│   │   ├── __tests__/
-│   │   │   ├── decorators/
-│   │   │   │   └── logging.decorator.test.ts
-│   │   │   ├── single-put.strategy.test.ts
-│   │   │   ├── multipart.strategy.test.ts
-│   │   │   └── strategy-factory.test.ts
-│   │   ├── single-put.strategy.ts
-│   │   ├── multipart.strategy.ts
-│   │   ├── strategy-factory.ts
-│   │   ├── decorators/
-│   │   │   └── logging.decorator.ts
-│   │   └── index.ts
-│   ├── tmp/
-│   │   └── fixtures.json
-│   │   └── index.ts
-│   ├── types/
-│   │   └── aws-lite-s3.d.ts
-│   ├── utils/
-│   │   ├── ByteCountingTransform.ts
-│   │   ├── index.ts
-│   └── media.ts
-│   └── media.test.ts
-│   └── main.ts
-```
-
----
-
-## Prerequisites
-
-- **Node.js** ≥ 18 (recommended)
-- **pnpm**
-- **Vitest** for testing (installed as a dev dependency)
-- Optionally, **Docker** + **MinIO** (or any S3-compatible service) for local integration tests
-
----
-
-## Installation
-
-1. **Clone** the repository:
-
-   ```bash
-   git clone https://github.com/Pawan459/media-uploader.git
-   ```
-
-2. **Install** dependencies:
-
-   ```bash
-   cd media-uploader
-   pnpm install
-   ```
-
-3. **Build** (optional if using TS directly):
-
-   ```bash
-   pnpm build
-   ```
-
-4. **Run** the main script:
-
-   ```bash
-   pnpm start
-   ```
-
-5. **Run** the tests:
-
-   ```bash
-   pnpm test
-   ```
-
----
-
-## Usage
-
-Below is an **example** usage with a **`Media`** class that picks Single vs. Multipart.  
-Typically:
-
-```ts
-import { Media } from "./media"; // adjust path
-
-async function main() {
-  const media = new Media({
-    s3Endpoint: "http://localhost:9000",
-    s3Region: "us-east-1",
-    bucket: "my-bucket",
-    accessKeyId: "dummy",
-    secretAccessKey: "dummy",
-    multipartThreshold: 5 * 1024 * 1024, // 5MB
-    multipartPartSize: 5 * 1024 * 1024,
-    multipartConcurrency: 3,
-  });
-
-  try {
-    const key = await media.uploadUrl({
-      sourceUrl: "https://example.com/large-video.mp4",
-      destinationDir: "videos",
-      maxFileSize: 50 * 1024 * 1024, // 50MB
-    });
-    console.log("Uploaded with key:", key);
-  } catch (err) {
-    console.error("Upload failed:", err);
-  }
-}
-
-main();
-```
-
-### Single PUT Example
-
-If your HEAD request shows a `Content-Length` < `multipartThreshold`, the code automatically uses **`SinglePutStrategy`**. It streams the file once, does `PutObject`, and returns the final key.
-
-### Multipart Upload Example
-
-If the file is **bigger** than `multipartThreshold` or the `Content-Length` is missing, it uses **`MultipartStrategy`**, splitting the file into parts. Each part is uploaded in parallel up to `multipartConcurrency`. If any part fails, the upload is **aborted**.
-
----
-
-## Testing
-
-We use **Vitest** for testing, with **mocks** for both:
-
-- **`undici.request`**: We simulate HEAD and GET calls in memory, returning custom status codes, headers, and Node streams.
-- **S3**: We mock `PutObject`, `CreateMultipartUpload`, `UploadPart`, etc. to test concurrency, large-file handling, and part-failure scenarios.
-
-### Running Tests
+**See it yourself**, no storage needed:
 
 ```bash
-pnpm test
-# or
-pnpm vitest
+git clone https://github.com/Pawan459/media-uploader && cd media-uploader && pnpm install
+npx tsx lost-part.mts                                     # stored 24.1 MB (identical)
+git checkout d377287 -- src && npx tsx lost-part.mts      # stored 18.9 MB (not the same file)
+git checkout main -- src
 ```
 
-### Mocks & Edge Cases
+## How it is built
 
-1. **HEAD 404** or 5xx => throws `RemoteServerError`
-2. **Content-Length** > `maxFileSize` => throws `FileTooLargeError`
-3. Missing `Content-Length` => defaults to multipart (part streaming)
-4. Any part upload failing => entire upload is aborted (`AbortMultipartUpload`), top-level rejects
-5. SinglePut => if the file stream grows beyond maxFileSize mid-read, it aborts
+| Part | Why |
+| --- | --- |
+| [Strategy factory](src/strategies/strategy-factory.ts) | Below 5 MB one PUT is enough. Above it, or when the size is unknown, the file goes in parts |
+| [Multipart strategy](src/strategies/multipart.strategy.ts) | At most 3 parts of 5 MB on their way at once, so memory stays flat however large the file is |
+| [Single PUT strategy](src/strategies/single-put.strategy.ts) | Counts bytes while streaming and stops at the size limit, even when the source did not tell its size |
+| [Logging decorator](src/strategies/decorators/logging.decorator.ts) | Logs around any strategy without touching it |
+| [Typed errors](src/errors/error.ts) | Too large, wrong type and a failing source are different problems for the caller |
 
----
+## Use it
 
-## Key Files & Descriptions
+```ts
+const media = new Media({
+  s3Endpoint: "http://localhost:9000",
+  s3Region: "us-east-1",
+  bucket: "dummy-bucket",
+  accessKeyId: "dummy-user",
+  secretAccessKey: "dummy-password",
+});
 
-- **`src/media.ts`**  
-  The main entry point. Orchestrates the HEAD request, picks single vs. multipart strategy (via a factory).
-- **`src/strategies/single-put.strategy.ts`**  
-  Streams the file in one go.
-- **`src/strategies/multipart.strategy.ts`**  
-  Splits the file, concurrency gating, aborts on error.
-- **`src/errors.ts`**  
-  Custom errors: `FileTooLargeError`, `RemoteServerError`, `UnsupportedContentTypeError`.
-- **`tests/strategies/multipart-strategy.test.ts`**  
-  Demonstrates concurrency, failing parts, large-file checks.
+const key = await media.uploadUrl({
+  sourceUrl: "https://example.com/film.mp4",
+  destinationDir: "videos",
+  maxFileSize: 50 * 1024 * 1024,
+});
+```
 
----
+`docker compose up -d` starts a local store, `pnpm start` copies the sample files into it, `pnpm test` runs the 32 tests.
 
-## Contributing
-
-We welcome contributions! Feel free to:
-
-- **Open Issues** for bugs or feature requests.
-- **Fork** and submit a Pull Request.
-- Add or improve tests, especially for advanced edge cases (multipart resuming, very large files, etc.).
-
-Please follow the [Conventional Commits](https://www.conventionalcommits.org/) style if possible.
-
----
-
-## License
-
-This project is licensed under the **BSD 3-Clause License**. See [LICENSE](./LICENSE) for details.
-
----
-
-**Happy uploading!** If you have any questions or run into issues, don’t hesitate to open an issue or pull request.
+BSD 3-Clause. Written by [Pawan Yadav](https://github.com/Pawan459).
