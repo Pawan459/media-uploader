@@ -43,8 +43,39 @@ export class MultipartStrategy implements UploaderStrategy {
     let partNumber = 1;
     let totalBytesRead = 0;
     let buffer = Buffer.allocUnsafe(0);
+    let failure: { error: unknown } | undefined;
     const eTags: Array<{ ETag: string; PartNumber: number }> = [];
     const inFlight = new Set<Promise<void>>();
+
+    /** Waits for a free slot, then starts the next part. */
+    const startPart = async (body: Buffer) => {
+      while (inFlight.size >= this.multipartConcurrency) {
+        await Promise.race(inFlight);
+      }
+      if (failure) throw failure.error;
+
+      const currentPart = partNumber++;
+      // Each part leaves the set only when it has settled itself, and keeps
+      // its error for the loop, so no part is lost and no rejection unhandled.
+      const upload: Promise<void> = this.uploadSinglePart(
+        s3,
+        bucket,
+        key,
+        uploadId,
+        currentPart,
+        body,
+      )
+        .then((etag) => {
+          eTags.push({ ETag: etag, PartNumber: currentPart });
+        })
+        .catch((error: unknown) => {
+          failure ??= { error };
+        })
+        .finally(() => {
+          inFlight.delete(upload);
+        });
+      inFlight.add(upload);
+    };
 
     try {
       for await (const chunk of getResp.body) {
@@ -62,49 +93,16 @@ export class MultipartStrategy implements UploaderStrategy {
         while (buffer.length >= this.multipartPartSize) {
           const partData = buffer.subarray(0, this.multipartPartSize);
           buffer = buffer.subarray(this.multipartPartSize);
-
-          const currentPart = partNumber++;
-          const uploadPromise = (async () => {
-            const etag = await this.uploadSinglePart(
-              s3,
-              bucket,
-              key,
-              uploadId,
-              currentPart,
-              partData,
-            );
-            eTags.push({ ETag: etag, PartNumber: currentPart });
-          })();
-
-          inFlight.add(uploadPromise);
-
-          // If we exceed concurrency, wait for at least one to finish
-          if (inFlight.size >= this.multipartConcurrency) {
-            await Promise.race(inFlight);
-            this.cleanupResolvedPromises(inFlight);
-          }
+          await startPart(partData);
         }
       }
 
       // leftover
-      if (buffer.length > 0) {
-        const currentPart = partNumber++;
-        const uploadPromise = (async () => {
-          const etag = await this.uploadSinglePart(
-            s3,
-            bucket,
-            key,
-            uploadId,
-            currentPart,
-            buffer,
-          );
-          eTags.push({ ETag: etag, PartNumber: currentPart });
-        })();
-        inFlight.add(uploadPromise);
-      }
+      if (buffer.length > 0) await startPart(buffer);
 
       // Wait for all
       await Promise.all(inFlight);
+      if (failure) throw failure.error;
 
       // Sort by part number
       eTags.sort((a, b) => a.PartNumber - b.PartNumber);
@@ -121,13 +119,15 @@ export class MultipartStrategy implements UploaderStrategy {
 
       return key;
     } catch (err) {
+      // S3 can keep a part that lands after the abort, so let open parts settle.
+      await Promise.all(inFlight);
       await this.abortMultipart(s3, bucket, key, uploadId);
       throw err;
     }
   }
 
   private async uploadSinglePart(
-    s3: any,
+    s3: any, // @aws-lite/s3-types leaves UploadId out of UploadPart
     bucket: string,
     key: string,
     uploadId: string,
@@ -136,7 +136,9 @@ export class MultipartStrategy implements UploaderStrategy {
   ): Promise<string> {
     const result = await s3.UploadPart({
       Bucket: bucket,
-      Key: `${key}?partNumber=${partNumber}&uploadId=${uploadId}`,
+      Key: key,
+      PartNumber: partNumber,
+      UploadId: uploadId,
       Body: body,
     });
     if (!result.ETag) {
@@ -156,14 +158,5 @@ export class MultipartStrategy implements UploaderStrategy {
       Key: key,
       UploadId: uploadId,
     });
-  }
-
-  /** Removes settled promises from the concurrency set after race. */
-  private cleanupResolvedPromises(inFlight: Set<Promise<void>>) {
-    for (const p of [...inFlight]) {
-      // A real concurrency library (e.g. p-limit) can manage this more gracefully.
-      // This approach simply removes them from the set after we know at least one finished.
-      inFlight.delete(p);
-    }
   }
 }

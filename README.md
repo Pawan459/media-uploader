@@ -43,8 +43,9 @@ This repository demonstrates:
 2. **Multipart Upload**
 
    - Splits the remote file into parts (configurable size, default 5 MB)
-   - Uploads parts **concurrently** (default concurrency 3)
-   - Aborts upload if **any** part fails
+   - Uploads parts **concurrently**, never more than the limit (default 3)
+   - Completes only after **every** part has landed, however slow one is
+   - If **any** part fails, waits for the open parts, then aborts once, so S3 keeps no stray parts
 
 3. **Error Handling**
 
